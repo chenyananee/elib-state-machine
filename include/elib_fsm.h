@@ -3,9 +3,10 @@
  * Four independent flavours, compile only what you use:
  *   elib_fsm        switch/case state tracker (delayed goto, no callbacks)
  *   elib_fsm_cb     callback table (entry/exit/run/event, delayed goto,
- *                   critical-state transition_event)
+ *                   critical-state transition_event; events only via dispatch)
  *   elib_fsm_hsm    hierarchical machine (parent/initial table, event
- *                   bubbling, strict-LCA external transitions)
+ *                   bubbling, strict-LCA external transitions; events only
+ *                   via dispatch)
  *   elib_fsm_hsm_hist   hsm + deep history (last_active chains)
  *
  * Rules of the game:
@@ -21,8 +22,15 @@
  *  - state values are user-defined ints; ELIB_FSM_STATE_INVALID (-1)
  *    is reserved by convention and rejected at init wherever a table
  *    exists to check (fsm has no table: user owns that responsibility)
+ *  - one polling convention across the four flavours: poll(ctx,
+ *    period_ms) returns the current state, period_ms=0 means "no time
+ *    elapsed" (a delayed transition freezes, the call is still legal),
+ *    and the tick's period reaches run() verbatim -- a delayed arrival
+ *    never receives an overshoot remainder
+ *  - events never arrive through poll: a state sees one only when the
+ *    flavour's dispatch is called (fsm has no event channel at all)
  *
- * Version: 2.0.0
+ * Version: 3.0.0
  */
 #ifndef ELIB_FSM_H
 #define ELIB_FSM_H
@@ -35,7 +43,7 @@
 extern "C" {
 #endif
 
-#define ELIB_FSM_VERSION "2.0.0"
+#define ELIB_FSM_VERSION "3.0.0"
 
 /* ---- maximum hierarchy depth (hsm / hsm_hist only) ----
  *
@@ -77,18 +85,24 @@ typedef enum {
 
 typedef void (*elib_fsm_cb_entry_fn)(elib_fsm_state_t state, void *user_data);
 typedef void (*elib_fsm_cb_exit_fn)(elib_fsm_state_t state, void *user_data);
-typedef void (*elib_fsm_cb_run_fn)(void *user_data);
+
+/* Tick callback: period_ms is the period of the poll() call that ran
+ * it, forwarded verbatim (0 included). Data parameters come first,
+ * user_data last -- the family convention. */
+typedef void (*elib_fsm_cb_run_fn)(uint32_t period_ms, void *user_data);
+
 typedef void (*elib_fsm_cb_event_fn)(void *event_data, void *user_data);
 
 /* Critical-state event callback (fsm_cb only).
  *
- * Called when an event is delivered (via poll or dispatch) while a
- * delayed transition is pending: the machine has already exited the
- * source state and has no active state.
+ * Called when dispatch() delivers an event while a delayed transition
+ * is pending: the machine has already exited the source state and has
+ * no active state at all. poll() never takes this path -- events reach
+ * a machine only through dispatch().
  *   from         - source state that was exited when the delay started
  *   to           - pending target state (delayed_target)
- *   remaining_ms - milliseconds left before the transition fires, taken
- *                  BEFORE the current tick's period is applied
+ *   remaining_ms - milliseconds left before the transition fires, read
+ *                  at the moment dispatch() is called
  * Nullable: when NULL, such events are dropped. */
 typedef void (*elib_fsm_cb_transition_event_fn)(void *event_data,
                                                 elib_fsm_state_t from,
@@ -158,6 +172,10 @@ elib_fsm_err_t elib_fsm_goto(elib_fsm_ctx_t *ctx,
  *                  transitions never advance, but the call is legal)
  * @return Current state; ELIB_FSM_STATE_INVALID while a delayed
  *         transition is pending (or uninitialized ctx)
+ *
+ * Signature and period_ms semantics are identical in all four
+ * flavours; porting a machine between them does not touch the tick
+ * call site.
  */
 elib_fsm_state_t elib_fsm_poll(elib_fsm_ctx_t *ctx, uint32_t period_ms);
 
@@ -181,7 +199,7 @@ typedef struct {
     elib_fsm_cb_entry_fn entry;       /* Entry callback (nullable) */
     elib_fsm_cb_exit_fn exit;         /* Exit callback (nullable) */
     elib_fsm_cb_run_fn run;           /* Run/loop callback (nullable) */
-    elib_fsm_cb_event_fn event;       /* Poll event callback (nullable) */
+    elib_fsm_cb_event_fn event;       /* Event callback, dispatch only (nullable) */
 } elib_fsm_cb_state_desc_t;
 
 /* Context (user-allocated) */
@@ -249,31 +267,33 @@ elib_fsm_err_t elib_fsm_cb_goto(elib_fsm_cb_ctx_t *ctx,
                                  uint32_t delay_ms);
 
 /**
- * @brief Advance one tick: deliver event, call run, return state
+ * @brief Advance one tick: call run, return state (events never here)
  * @param ctx Context pointer
- * @param period_ms Duration of this tick, 0 = no time passes (delayed
- *                  transitions never advance, but critical-state
- *                  events are still delivered)
- * @param event_data This tick's event, NULL = "no event" (event
- *                   callbacks skipped, run still fires)
+ * @param period_ms Duration of this tick, handed to run() verbatim;
+ *                  0 = no time passes (a delayed transition never
+ *                  advances)
  * @return Current state; ELIB_FSM_STATE_INVALID while a delayed
  *         transition is pending (or uninitialized ctx)
  *
- * Normal tick: event(current) then run(current). Expiring tick:
- * entry(target) first, then event/run of the NEW state.
+ * Normal tick: run(current, period_ms). Expiring tick: entry(target)
+ * first, then run(target, period_ms). A tick inside a pending delay
+ * fires no callback at all -- it only counts the delay down.
+ *
+ * Events are delivered EXCLUSIVELY through elib_fsm_cb_dispatch();
+ * poll() is the time/run pump of this flavour.
  */
-elib_fsm_state_t elib_fsm_cb_poll(elib_fsm_cb_ctx_t *ctx, uint32_t period_ms,
-                                   void *event_data);
+elib_fsm_state_t elib_fsm_cb_poll(elib_fsm_cb_ctx_t *ctx, uint32_t period_ms);
 
 /**
- * @brief Deliver an event on demand (no run callback, repeatable)
+ * @brief Deliver an event on demand (the only event entry point)
  * @param ctx Context pointer
  * @param event_data Event pointer, NULL = dropped (returns OK)
  * @return elib_fsm_err_t error code
  *
  * Normal state: event(current). Pending delayed transition:
  * transition_event(from, to, remaining) instead, dropped when that
- * callback is NULL.
+ * callback is NULL. poll() never delivers events; this is the one and
+ * only path into a state's event callback.
  */
 elib_fsm_err_t elib_fsm_cb_dispatch(elib_fsm_cb_ctx_t *ctx, void *event_data);
 
@@ -309,7 +329,8 @@ typedef struct {
     elib_fsm_state_t initial;                    /* Default substate, INVALID = leaf */
     elib_fsm_cb_entry_fn entry;                  /* Entry callback (nullable) */
     elib_fsm_cb_exit_fn exit;                    /* Exit callback (nullable) */
-    elib_fsm_cb_run_fn run;                      /* Poll tick callback (nullable);
+    elib_fsm_cb_run_fn run;                      /* Poll tick callback (nullable),
+                                                      receives the tick's period_ms;
                                                       leaf states only: poll calls
                                                       the run of the active LEAF,
                                                       composites are not run */
@@ -379,8 +400,17 @@ elib_fsm_err_t elib_fsm_hsm_goto(elib_fsm_hsm_ctx_t *ctx,
 
 /**
  * @brief Advance one tick: run the active LEAF, return it
+ * @param ctx Context pointer
+ * @param period_ms Duration of this tick, handed to the leaf's run()
+ *                  verbatim (0 included); the engine keeps no period
+ *                  state of its own
+ * @return Current leaf state; ELIB_FSM_STATE_INVALID on a NULL or
+ *         uninitialized ctx
+ *
+ * Events never arrive through poll; they reach the machine only via
+ * elib_fsm_hsm_dispatch().
  */
-elib_fsm_state_t elib_fsm_hsm_poll(elib_fsm_hsm_ctx_t *ctx);
+elib_fsm_state_t elib_fsm_hsm_poll(elib_fsm_hsm_ctx_t *ctx, uint32_t period_ms);
 
 /**
  * @brief Dispatch an event along the active path, bubbling upward
@@ -418,8 +448,9 @@ typedef struct {
     elib_fsm_state_t last_active;                /* Runtime history (framework-managed) */
     elib_fsm_cb_entry_fn entry;                  /* Entry callback (nullable) */
     elib_fsm_cb_exit_fn exit;                    /* Exit callback (nullable) */
-    elib_fsm_cb_run_fn run;                      /* Poll tick callback (nullable;
-                                                      leaf only, as hsm) */
+    elib_fsm_cb_run_fn run;                      /* Poll tick callback (nullable,
+                                                      receives period_ms; leaf only,
+                                                      as hsm) */
     elib_fsm_hsm_handler_fn handler;             /* Event handler (nullable) */
 } elib_fsm_hsm_hist_state_desc_t;
 
@@ -491,8 +522,17 @@ elib_fsm_err_t elib_fsm_hsm_hist_reset(elib_fsm_hsm_hist_ctx_t *ctx,
 
 /**
  * @brief Advance one tick: run the active leaf, return it
+ * @param ctx Context pointer
+ * @param period_ms Duration of this tick, handed to the leaf's run()
+ *                  verbatim; the engine keeps no period state
+ * @return Current leaf state; ELIB_FSM_STATE_INVALID on a NULL or
+ *         uninitialized ctx
+ *
+ * Events never arrive through poll; they reach the machine only via
+ * elib_fsm_hsm_hist_dispatch().
  */
-elib_fsm_state_t elib_fsm_hsm_hist_poll(elib_fsm_hsm_hist_ctx_t *ctx);
+elib_fsm_state_t elib_fsm_hsm_hist_poll(elib_fsm_hsm_hist_ctx_t *ctx,
+                                        uint32_t period_ms);
 
 /**
  * @brief Dispatch an event along the active path (as hsm)

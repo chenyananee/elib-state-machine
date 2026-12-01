@@ -349,7 +349,7 @@ elib_fsm_err_t elib_fsm_hsm_goto(elib_fsm_hsm_ctx_t *ctx,
     return ELIB_FSM_OK;
 }
 
-elib_fsm_state_t elib_fsm_hsm_poll(elib_fsm_hsm_ctx_t *ctx) {
+elib_fsm_state_t elib_fsm_hsm_poll(elib_fsm_hsm_ctx_t *ctx, uint32_t period_ms) {
     const elib_fsm_hsm_state_desc_t *desc;
 
     if (ctx == NULL || !ctx->bit_flags.initialized) {
@@ -358,7 +358,7 @@ elib_fsm_state_t elib_fsm_hsm_poll(elib_fsm_hsm_ctx_t *ctx) {
 
     desc = hsm_find_state(ctx->states, ctx->state_count, ctx->current);
     if (desc != NULL && desc->run != NULL) {
-        desc->run(ctx->user_data);
+        desc->run(period_ms, ctx->user_data);
     }
 
     return ctx->current;

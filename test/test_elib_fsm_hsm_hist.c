@@ -40,6 +40,7 @@
 static int entry_count;
 static int exit_count;
 static int run_count;
+static uint32_t last_run_period;
 static elib_fsm_state_t last_entry_state;
 static elib_fsm_state_t last_exit_state;
 
@@ -47,6 +48,7 @@ static void reset_callback_state(void) {
     entry_count = 0;
     exit_count = 0;
     run_count = 0;
+    last_run_period = 0;
     last_entry_state = -99;
     last_exit_state = -99;
 }
@@ -63,9 +65,10 @@ static void on_exit(elib_fsm_state_t state, void *user_data) {
     last_exit_state = state;
 }
 
-static void on_run(void *user_data) {
+static void on_run(uint32_t period_ms, void *user_data) {
     (void)user_data;
     run_count++;
+    last_run_period = period_ms;
 }
 
 /* Handler tracking */
@@ -147,7 +150,6 @@ static elib_fsm_hsm_hist_state_desc_t test_states[] = {
 static elib_fsm_hsm_hist_state_desc_t selfleaf_states[] = {
     { ST_ROOT, INVALID, ST_A, INVALID, on_entry, on_exit, NULL,   NULL  },
     { ST_A,    ST_ROOT, ST_A1, INVALID, on_entry, on_exit, NULL,   handler_a  },
-    { ST_B,    ST_ROOT, ST_B1, INVALID, on_entry, on_exit, NULL,   NULL  },
     { ST_A1,   ST_A,    INVALID, INVALID, on_entry, on_exit, on_run, on_handler_goto_self },
     { ST_A2,   ST_A,    INVALID, INVALID, on_entry, on_exit, on_run, NULL  },
 };
@@ -155,7 +157,6 @@ static elib_fsm_hsm_hist_state_desc_t selfleaf_states[] = {
 static elib_fsm_hsm_hist_state_desc_t ancestorleaf_states[] = {
     { ST_ROOT, INVALID, ST_A, INVALID, on_entry, on_exit, NULL,   NULL  },
     { ST_A,    ST_ROOT, ST_A1, INVALID, on_entry, on_exit, NULL,   handler_a  },
-    { ST_B,    ST_ROOT, ST_B1, INVALID, on_entry, on_exit, NULL,   NULL  },
     { ST_A1,   ST_A,    INVALID, INVALID, on_entry, on_exit, on_run, on_handler_goto_ancestor_sameleaf },
     { ST_A2,   ST_A,    INVALID, INVALID, on_entry, on_exit, on_run, NULL  },
 };
@@ -447,7 +448,7 @@ static void test_uninitialized_context(void) {
     elib_fsm_hsm_hist_deinit(&test_ctx);
 
     assert(elib_fsm_hsm_hist_goto(&test_ctx, ST_A) == ELIB_FSM_ERR_NOT_INITIALIZED);
-    assert(elib_fsm_hsm_hist_poll(&test_ctx) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_hsm_hist_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
     assert(elib_fsm_hsm_hist_current(&test_ctx) == ELIB_FSM_STATE_INVALID);
 
     int evt = 1;
@@ -752,18 +753,35 @@ static void test_poll_calls_run(void) {
     reset_test();
     reset_callback_state();
 
-    elib_fsm_hsm_hist_poll(&test_ctx);
+    elib_fsm_hsm_hist_poll(&test_ctx, 10);
     assert(run_count == 1);
 
-    elib_fsm_hsm_hist_poll(&test_ctx);
+    elib_fsm_hsm_hist_poll(&test_ctx, 10);
     assert(run_count == 2);
+
+    printf("PASSED\n");
+}
+
+/* v3: the tick period reaches the active leaf's run verbatim. */
+static void test_poll_forwards_period_to_run(void) {
+    printf("Test: poll forwards period_ms to the leaf run... ");
+    reset_test();
+    reset_callback_state();
+
+    elib_fsm_hsm_hist_poll(&test_ctx, 7);
+    assert(run_count == 1);
+    assert(last_run_period == 7);
+
+    elib_fsm_hsm_hist_poll(&test_ctx, 0);
+    assert(run_count == 2);
+    assert(last_run_period == 0);
 
     printf("PASSED\n");
 }
 
 static void test_poll_null_ctx(void) {
     printf("Test: poll with null ctx... ");
-    assert(elib_fsm_hsm_hist_poll(NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_hsm_hist_poll(NULL, 10) == ELIB_FSM_STATE_INVALID);
     printf("PASSED\n");
 }
 
@@ -1000,6 +1018,7 @@ int main(void) {
 
     printf("--- poll ---\n");
     test_poll_calls_run();
+    test_poll_forwards_period_to_run();
     test_poll_null_ctx();
 
     printf("--- dispatch ---\n");

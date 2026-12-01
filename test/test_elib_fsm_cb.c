@@ -1,10 +1,13 @@
-/* test_elib_fsm_cb.c - Callback State Machine Unit Tests (v2)
+/* test_elib_fsm_cb.c - Callback State Machine Unit Tests (v3)
  *
- * Ported from v1 plus v2 additions:
+ * Ported from v1 plus v2/v3 additions:
  *  - init-time table validation: duplicate state values, the reserved
  *    INVALID value rejected; rejection leaves ctx and callbacks clean
  *  - entry callbacks may goto inside init (initialized flag is up)
- *  - poll(0) contract: delay frozen, critical-state events still relayed
+ *  - v3: poll(ctx, period_ms) is time/run only -- period_ms reaches run
+ *    verbatim and events travel EXCLUSIVELY through dispatch
+ *  - v3 poll(0) contract: delay frozen, nothing delivered (events are a
+ *    dispatch matter)
  */
 #include <stdio.h>
 #include <string.h>
@@ -20,6 +23,7 @@
 static int entry_count;
 static int exit_count;
 static int run_count;
+static uint32_t last_run_period;
 static int event_count;
 static void *last_event_data;
 static elib_fsm_state_t last_entry_state;
@@ -47,6 +51,7 @@ static void reset_callback_state(void) {
     entry_count = 0;
     exit_count = 0;
     run_count = 0;
+    last_run_period = 0;
     event_count = 0;
     last_event_data = NULL;
     last_entry_state = -99;
@@ -73,9 +78,10 @@ static void on_exit(elib_fsm_state_t state, void *user_data) {
     last_exit_state = state;
 }
 
-static void on_run(void *user_data) {
+static void on_run(uint32_t period_ms, void *user_data) {
     (void)user_data;
     run_count++;
+    last_run_period = period_ms;
     log_call('R');
 }
 
@@ -228,9 +234,11 @@ static void test_init_entry_goto_reentry(void) {
                                                STATE_IDLE, NULL, NULL);
         assert(err == ELIB_FSM_OK);
 
-        /* entry(IDLE) ran, its goto fired exit(IDLE) + entry(ACTIVE) */
+        /* entry(IDLE) ran, its goto fired exit(IDLE) + entry(ACTIVE).
+         * Only ACTIVE's on_entry increments the counter: IDLE's entry
+         * slot is on_entry_relocate. */
         assert(elib_fsm_cb_current(&ctx) == STATE_ACTIVE);
-        assert(entry_count == 2);           /* IDLE relocated, then ACTIVE */
+        assert(entry_count == 1);
         assert(last_entry_state == STATE_ACTIVE);
         assert(exit_count == 1);
         assert(last_exit_state == STATE_IDLE);
@@ -254,7 +262,7 @@ static void test_uninitialized_context(void) {
     elib_fsm_cb_deinit(&test_ctx);
 
     assert(elib_fsm_cb_goto(&test_ctx, STATE_ACTIVE, 0) == ELIB_FSM_ERR_NOT_INITIALIZED);
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
     assert(elib_fsm_cb_current(&test_ctx) == ELIB_FSM_STATE_INVALID);
 
     printf("PASSED\n");
@@ -342,12 +350,12 @@ static void test_delayed_entry_fires_at_expiration(void) {
     assert(exit_count == 1);
 
     /* Not yet expired */
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == ELIB_FSM_STATE_INVALID);
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
     assert(entry_count == 0);
 
     /* Expires on third tick: remaining=10 <= period=10 */
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == STATE_ACTIVE);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == STATE_ACTIVE);
     assert(entry_count == 1);
     assert(last_entry_state == STATE_ACTIVE);
     assert(elib_fsm_cb_current(&test_ctx) == STATE_ACTIVE);
@@ -363,7 +371,7 @@ static void test_delayed_exact_period(void) {
     elib_fsm_cb_goto(&test_ctx, STATE_ACTIVE, 10);
     assert(exit_count == 1);
 
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == STATE_ACTIVE);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == STATE_ACTIVE);
     assert(entry_count == 1);
 
     printf("PASSED\n");
@@ -378,15 +386,15 @@ static void test_delayed_not_aligned(void) {
     assert(exit_count == 1);
 
     /* remaining=25, period=10: not expired -> remaining=15 */
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
     assert(entry_count == 0);
 
     /* remaining=15, period=10: not expired -> remaining=5 */
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
     assert(entry_count == 0);
 
     /* remaining=5, period=10: expired */
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == STATE_ACTIVE);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == STATE_ACTIVE);
     assert(entry_count == 1);
 
     printf("PASSED\n");
@@ -406,8 +414,8 @@ static void test_delayed_replaces_previous(void) {
     assert(exit_count == 1);  /* no additional exit */
 
     /* New delay is 20ms for STATE_ERROR */
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == ELIB_FSM_STATE_INVALID);
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == STATE_ERROR);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == STATE_ERROR);
     assert(entry_count == 1);
     assert(last_entry_state == STATE_ERROR);
 
@@ -421,34 +429,57 @@ static void test_poll_calls_run(void) {
     reset_test();
     reset_callback_state();
 
-    elib_fsm_cb_poll(&test_ctx, 10, NULL);
+    elib_fsm_cb_poll(&test_ctx, 10);
     assert(run_count == 1);
+    assert(last_run_period == 10);
 
-    elib_fsm_cb_poll(&test_ctx, 10, NULL);
+    elib_fsm_cb_poll(&test_ctx, 10);
     assert(run_count == 2);
 
     printf("PASSED\n");
 }
 
+/* v3: the tick period reaches run() verbatim, 0 included. */
+static void test_poll_forwards_period_to_run(void) {
+    printf("Test: poll forwards period_ms to run... ");
+    reset_test();
+    reset_callback_state();
+
+    elib_fsm_cb_poll(&test_ctx, 7);
+    assert(run_count == 1);
+    assert(last_run_period == 7);
+
+    elib_fsm_cb_poll(&test_ctx, 0);
+    assert(run_count == 2);
+    assert(last_run_period == 0);
+
+    printf("PASSED\n");
+}
+
 static void test_poll_skips_run_during_delay(void) {
-    printf("Test: poll skips event and run during delayed transition... ");
+    printf("Test: poll skips all callbacks during delayed transition... ");
     reset_test();
     reset_callback_state();
 
     elib_fsm_cb_goto(&test_ctx, STATE_ACTIVE, 50);
     assert(exit_count == 1);
 
-    /* poll should skip event and run during delay */
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == ELIB_FSM_STATE_INVALID);
+    /* poll during the delay: no entry, no event, no run */
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
     assert(event_count == 0);
     assert(run_count == 0);
+    assert(entry_count == 0);
 
-    /* After delay expires, poll should call entry, event, run */
-    int evt = 1;
-    elib_fsm_cb_poll(&test_ctx, 40, &evt);
+    /* Expiry tick: entry then run; the event still needs a dispatch */
+    elib_fsm_cb_poll(&test_ctx, 40);
     assert(entry_count == 1);
-    assert(event_count == 1);
+    assert(event_count == 0);
     assert(run_count == 1);
+
+    int evt = 1;
+    assert(elib_fsm_cb_dispatch(&test_ctx, &evt) == ELIB_FSM_OK);
+    assert(event_count == 1);
+    assert(last_event_data == &evt);
 
     printf("PASSED\n");
 }
@@ -463,68 +494,60 @@ static void test_poll_skips_null_run(void) {
     assert(entry_count == 1);
 
     run_count = 0;
-    elib_fsm_cb_poll(&test_ctx, 10, NULL);
+    elib_fsm_cb_poll(&test_ctx, 10);
     assert(run_count == 0);
 
     printf("PASSED\n");
 }
 
-/* --- Poll event callback tests --- */
+/* --- v3: poll / event separation --- */
 
-static void test_event_called_each_tick(void) {
-    printf("Test: poll calls event callback each tick... ");
+/* poll is the time/run pump only: an event never rides on a tick. */
+static void test_poll_never_delivers_event(void) {
+    printf("Test: poll never delivers an event... ");
     reset_test();
     reset_callback_state();
 
-    int evt = 42;
-    int evt2 = 43;
-    elib_fsm_cb_poll(&test_ctx, 10, &evt);
-    assert(event_count == 1);
-    assert(last_event_data == &evt);
-
-    elib_fsm_cb_poll(&test_ctx, 10, &evt2);
-    assert(event_count == 2);
-    assert(last_event_data == &evt2);
-
-    printf("PASSED\n");
-}
-
-static void test_event_called_before_run(void) {
-    printf("Test: event fires before run each tick... ");
-    reset_test();
-    reset_callback_state();
-
-    int evt = 1;
-    elib_fsm_cb_poll(&test_ctx, 10, &evt);
-    assert(event_count == 1);
+    elib_fsm_cb_poll(&test_ctx, 10);
+    assert(event_count == 0);
     assert(run_count == 1);
-    assert(strcmp(call_log, "ER") == 0);
+    assert(strcmp(call_log, "R") == 0);
+
+    elib_fsm_cb_poll(&test_ctx, 10);
+    assert(event_count == 0);
+    assert(run_count == 2);
+    assert(strcmp(call_log, "RR") == 0);
 
     printf("PASSED\n");
 }
 
-static void test_event_during_delay(void) {
-    printf("Test: event skipped during delayed transition... ");
+static void test_events_need_dispatch_after_delay(void) {
+    printf("Test: events need dispatch even after arriving... ");
     reset_test();
     reset_callback_state();
 
-    /* Delayed: exit(IDLE) fires, current stays IDLE during wait */
+    /* Delayed: exit(IDLE) fires, current stays IDLE during the wait */
     elib_fsm_cb_goto(&test_ctx, STATE_ACTIVE, 50);
     assert(exit_count == 1);
 
-    /* During delay: event and run both skipped */
-    elib_fsm_cb_poll(&test_ctx, 20, NULL);
+    /* During delay: poll fires nothing at all */
+    elib_fsm_cb_poll(&test_ctx, 20);
     assert(event_count == 0);
     assert(run_count == 0);
     assert(call_log_len == 0);
 
-    /* Expiring tick: entry(ACTIVE), then event(ACTIVE), then run(ACTIVE) */
-    int evt = 1;
-    elib_fsm_cb_poll(&test_ctx, 40, &evt);
-    assert(event_count == 1);
+    /* Expiring tick: entry(ACTIVE), then run(ACTIVE); still no event */
+    elib_fsm_cb_poll(&test_ctx, 40);
     assert(entry_count == 1);
     assert(run_count == 1);
-    assert(strcmp(call_log, "ER") == 0);
+    assert(event_count == 0);
+    assert(strcmp(call_log, "R") == 0);
+
+    /* The event is a separate dispatch on the now-active state */
+    int evt = 1;
+    assert(elib_fsm_cb_dispatch(&test_ctx, &evt) == ELIB_FSM_OK);
+    assert(event_count == 1);
+    assert(last_event_data == &evt);
 
     printf("PASSED\n");
 }
@@ -540,17 +563,17 @@ static void test_event_null_skipped(void) {
 
     event_count = 0;
     run_count = 0;
-    elib_fsm_cb_poll(&test_ctx, 10, NULL);
+    elib_fsm_cb_poll(&test_ctx, 10);
     assert(event_count == 0);
     assert(run_count == 0);
 
     printf("PASSED\n");
 }
 
-/* v2 contract: poll(0) during a critical window relays the event but
- * never advances (never fires) the delay. */
+/* v3 contract: poll(0) is legal, freezes the delay countdown and -- as
+ * events only travel through dispatch -- delivers nothing at all. */
 static void test_zero_period_poll_in_delay(void) {
-    printf("Test: poll(0) inside critical window relays but freezes... ");
+    printf("Test: poll(0) inside critical window fires nothing... ");
     elib_fsm_cb_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     elib_fsm_cb_init(&ctx, test_states, TEST_STATE_COUNT, STATE_IDLE, NULL,
@@ -561,12 +584,17 @@ static void test_zero_period_poll_in_delay(void) {
     elib_fsm_cb_goto(&ctx, STATE_ACTIVE, 50);
 
     for (int i = 0; i < 10; i++) {
-        assert(elib_fsm_cb_poll(&ctx, 0, &evt) == ELIB_FSM_STATE_INVALID);
+        assert(elib_fsm_cb_poll(&ctx, 0) == ELIB_FSM_STATE_INVALID);
     }
-    assert(trans_count == 10);           /* events still relayed */
-    assert(last_trans_remaining == 50);  /* countdown untouched */
-    assert(ctx.delayed_remaining == 50);
+    assert(trans_count == 0);            /* poll never relays */
     assert(entry_count == 0);            /* never landed */
+    assert(run_count == 0);
+    assert(ctx.delayed_remaining == 50); /* countdown untouched */
+
+    /* The critical-window relay lives in dispatch alone */
+    assert(elib_fsm_cb_dispatch(&ctx, &evt) == ELIB_FSM_OK);
+    assert(trans_count == 1);
+    assert(last_trans_remaining == 50);
 
     printf("PASSED\n");
 }
@@ -575,7 +603,7 @@ static void test_zero_period_poll_in_delay(void) {
 
 static void test_poll_null_ctx(void) {
     printf("Test: poll with null ctx... ");
-    assert(elib_fsm_cb_poll(NULL, 10, NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(NULL, 10) == ELIB_FSM_STATE_INVALID);
     printf("PASSED\n");
 }
 
@@ -615,11 +643,11 @@ static void test_previous(void) {
     assert(elib_fsm_cb_current(&test_ctx) == ELIB_FSM_STATE_INVALID);
     assert(elib_fsm_cb_previous(&test_ctx) == STATE_IDLE);
 
-    elib_fsm_cb_poll(&test_ctx, 50, NULL);
+    elib_fsm_cb_poll(&test_ctx, 50);
     assert(elib_fsm_cb_previous(&test_ctx) == STATE_IDLE);
 
     /* Delay expires, current=ACTIVE, previous=IDLE */
-    elib_fsm_cb_poll(&test_ctx, 50, NULL);
+    elib_fsm_cb_poll(&test_ctx, 50);
     assert(elib_fsm_cb_current(&test_ctx) == STATE_ACTIVE);
     assert(elib_fsm_cb_previous(&test_ctx) == STATE_IDLE);
 
@@ -649,11 +677,11 @@ static void test_previous_during_delay(void) {
     assert(elib_fsm_cb_previous(&test_ctx) == STATE_ACTIVE);
 
     /* Still pending: previous unchanged */
-    assert(elib_fsm_cb_poll(&test_ctx, 50, NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 50) == ELIB_FSM_STATE_INVALID);
     assert(elib_fsm_cb_previous(&test_ctx) == STATE_ACTIVE);
 
     /* Expires: current = ERROR, previous = ACTIVE */
-    assert(elib_fsm_cb_poll(&test_ctx, 50, NULL) == STATE_ERROR);
+    assert(elib_fsm_cb_poll(&test_ctx, 50) == STATE_ERROR);
     assert(elib_fsm_cb_previous(&test_ctx) == STATE_ACTIVE);
 
     printf("PASSED\n");
@@ -799,7 +827,7 @@ static void test_dispatch_multiple_times(void) {
 /* --- Transition (critical state) event callback tests --- */
 
 static void test_transition_event_poll_during_delay(void) {
-    printf("Test: poll delivers event to transition callback while delayed... ");
+    printf("Test: poll never reaches the transition callback... ");
     elib_fsm_cb_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     elib_fsm_cb_init(&ctx, test_states, TEST_STATE_COUNT, STATE_IDLE, NULL,
@@ -811,14 +839,18 @@ static void test_transition_event_poll_during_delay(void) {
     assert(exit_count == 1);
     assert(trans_count == 0);
 
-    assert(elib_fsm_cb_poll(&ctx, 20, &evt) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&ctx, 20) == ELIB_FSM_STATE_INVALID);
+    assert(trans_count == 0);   /* poll relays nothing */
+    assert(event_count == 0);
+    assert(run_count == 0);
+
+    /* The same event through the only event entry point is relayed */
+    assert(elib_fsm_cb_dispatch(&ctx, &evt) == ELIB_FSM_OK);
     assert(trans_count == 1);
     assert(last_trans_event == &evt);
     assert(last_trans_from == STATE_IDLE);
     assert(last_trans_to == STATE_ACTIVE);
-    assert(last_trans_remaining == 50);
-    assert(event_count == 0);   /* current state's event callback not used */
-    assert(run_count == 0);     /* run not called during delay */
+    assert(last_trans_remaining == 30);   /* read at dispatch time */
 
     printf("PASSED\n");
 }
@@ -833,10 +865,12 @@ static void test_transition_event_remaining_decrements(void) {
 
     int evt = 1;
     elib_fsm_cb_goto(&ctx, STATE_ACTIVE, 50);
-    elib_fsm_cb_poll(&ctx, 20, &evt);
-    assert(last_trans_remaining == 50);
-    elib_fsm_cb_poll(&ctx, 20, &evt);
+    elib_fsm_cb_poll(&ctx, 20);
+    elib_fsm_cb_dispatch(&ctx, &evt);
     assert(last_trans_remaining == 30);
+    elib_fsm_cb_poll(&ctx, 20);
+    elib_fsm_cb_dispatch(&ctx, &evt);
+    assert(last_trans_remaining == 10);
     assert(trans_count == 2);
 
     printf("PASSED\n");
@@ -853,14 +887,13 @@ static void test_transition_event_null_event_data_skipped(void) {
     int evt = 1;
     elib_fsm_cb_goto(&ctx, STATE_ACTIVE, 100);
 
-    /* null event_data: neither poll nor dispatch reaches the callback */
-    assert(elib_fsm_cb_poll(&ctx, 20, NULL) == ELIB_FSM_STATE_INVALID);
-    assert(trans_count == 0);
+    /* null event_data: dropped before the critical relay */
+    assert(elib_fsm_cb_poll(&ctx, 20) == ELIB_FSM_STATE_INVALID);
     assert(elib_fsm_cb_dispatch(&ctx, NULL) == ELIB_FSM_OK);
     assert(trans_count == 0);
 
     /* non-null event_data: callback fires */
-    assert(elib_fsm_cb_poll(&ctx, 20, &evt) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_dispatch(&ctx, &evt) == ELIB_FSM_OK);
     assert(trans_count == 1);
     assert(last_trans_event == &evt);
 
@@ -896,7 +929,8 @@ static void test_transition_event_null_drops(void) {
 
     int evt = 5;
     elib_fsm_cb_goto(&test_ctx, STATE_ACTIVE, 50);
-    assert(elib_fsm_cb_poll(&test_ctx, 20, &evt) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_cb_poll(&test_ctx, 20) == ELIB_FSM_STATE_INVALID);
+    assert(trans_count == 0);   /* poll never relays, callback or not */
     assert(elib_fsm_cb_dispatch(&test_ctx, &evt) == ELIB_FSM_OK);
     assert(trans_count == 0);
     assert(event_count == 0);
@@ -913,26 +947,30 @@ static void test_transition_event_not_called_on_expiry(void) {
                      on_transition_event);
     reset_callback_state();
 
-    int evt = 3;
     elib_fsm_cb_goto(&ctx, STATE_ACTIVE, 10);
-    assert(elib_fsm_cb_poll(&ctx, 10, &evt) == STATE_ACTIVE);
-    assert(trans_count == 0);   /* arrival uses the target's normal event */
+    assert(elib_fsm_cb_poll(&ctx, 10) == STATE_ACTIVE);
+    assert(trans_count == 0);   /* arrival is a plain tick */
     assert(entry_count == 1);
+    assert(event_count == 0);   /* no event rides on the tick */
+    assert(run_count == 1);
+
+    /* The arrival's event is a dispatch on the new state */
+    int evt = 3;
+    assert(elib_fsm_cb_dispatch(&ctx, &evt) == ELIB_FSM_OK);
     assert(event_count == 1);
     assert(last_event_data == &evt);
-    assert(run_count == 1);
 
     printf("PASSED\n");
 }
 
-/* --- Null event_data tests --- */
+/* --- v3: event delivery is the dispatch's job, never poll's --- */
 
-static void test_poll_null_event_skips_event(void) {
-    printf("Test: poll with null event_data skips event but still runs... ");
+static void test_poll_runs_without_event(void) {
+    printf("Test: poll runs without any event... ");
     reset_test();
     reset_callback_state();
 
-    elib_fsm_cb_poll(&test_ctx, 10, NULL);
+    elib_fsm_cb_poll(&test_ctx, 10);
     assert(event_count == 0);
     assert(run_count == 1);
     assert(call_log_len == 1 && call_log[0] == 'R');
@@ -940,13 +978,13 @@ static void test_poll_null_event_skips_event(void) {
     printf("PASSED\n");
 }
 
-static void test_expiry_null_event_skips_event(void) {
-    printf("Test: expiring tick with null event_data skips event... ");
+static void test_expiry_tick_runs_only(void) {
+    printf("Test: expiring tick runs only (event needs dispatch)... ");
     reset_test();
     reset_callback_state();
 
     elib_fsm_cb_goto(&test_ctx, STATE_ACTIVE, 10);
-    assert(elib_fsm_cb_poll(&test_ctx, 10, NULL) == STATE_ACTIVE);
+    assert(elib_fsm_cb_poll(&test_ctx, 10) == STATE_ACTIVE);
     assert(entry_count == 1);
     assert(event_count == 0);
     assert(run_count == 1);
@@ -974,11 +1012,11 @@ int main(void) {
     test_delayed_not_aligned();
     test_delayed_replaces_previous();
     test_poll_calls_run();
+    test_poll_forwards_period_to_run();
     test_poll_skips_run_during_delay();
     test_poll_skips_null_run();
-    test_event_called_each_tick();
-    test_event_called_before_run();
-    test_event_during_delay();
+    test_poll_never_delivers_event();
+    test_events_need_dispatch_after_delay();
     test_event_null_skipped();
     test_zero_period_poll_in_delay();
     test_poll_null_ctx();
@@ -1001,8 +1039,8 @@ int main(void) {
     test_transition_event_null_drops();
     test_transition_event_not_called_on_expiry();
     test_transition_event_null_event_data_skipped();
-    test_poll_null_event_skips_event();
-    test_expiry_null_event_skips_event();
+    test_poll_runs_without_event();
+    test_expiry_tick_runs_only();
 
     printf("\n=== All tests passed ===\n");
     return 0;

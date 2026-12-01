@@ -9,7 +9,7 @@ An elibs family member: zero dynamic memory, no global variables, C99, single um
 ## Features
 
 - **Switch/Case state machine** (`elib_fsm`): a lightweight state tracker supporting immediate and delayed transitions
-- **Callback state machine** (`elib_fsm_cb`): entry/exit/run/event callback scheduling, on-demand event dispatch, delayed transitions, and event hand-off during the critical window
+- **Callback state machine** (`elib_fsm_cb`): entry/exit/run/event callback scheduling, on-demand event dispatch (events **only** via `dispatch`), delayed transitions, and event hand-off during the critical window
 - **Hierarchical state machine** (`elib_fsm_hsm`): parent/child states, event bubbling, and external transition (strict LCA domain) semantics
 - **Hierarchical state machine with history** (`elib_fsm_hsm_hist`): deep history, `goto` automatically restores the last active substate, and `reset` returns to the initial state in one call
 - **Full structure validation at init**: the state table is validated once in `init` — cycles, excessive depth, duplicate values, the reserved value `-1`, dangling references and non-immediate initial states are all rejected; an illegal configuration never reaches runtime
@@ -44,6 +44,8 @@ gcc -std=c99 -DELIB_FSM_HSM_MAX_DEPTH=32 -c elib_fsm_hsm_hist_core.c -I include
 When undefined, the default `16` is used.
 
 ## Quick Start
+
+All four modes share one `poll` signature, `poll(ctx, period_ms)`. `period_ms` is this tick's period and is forwarded to `run` verbatim (0 included); events never arrive through `poll`, only through the mode's `dispatch`.
 
 ### Switch/Case State Machine
 
@@ -82,7 +84,7 @@ Define state descriptors with callbacks (a const table may live in flash):
 
 static void on_entry(elib_fsm_state_t state, void *user_data) { /* ... */ }
 static void on_exit(elib_fsm_state_t state, void *user_data) { /* ... */ }
-static void on_run(void *user_data) { /* ... */ }
+static void on_run(uint32_t period_ms, void *user_data) { /* tick period passed through */ }
 static void on_event(void *event_data, void *user_data) { /* ... */ }
 
 static const elib_fsm_cb_state_desc_t states[] = {
@@ -95,9 +97,10 @@ elib_fsm_cb_ctx_t ctx;
 elib_fsm_cb_init(&ctx, states, 2, STATE_IDLE, NULL, NULL);
 
 elib_fsm_cb_goto(&ctx, STATE_ACTIVE, 0);   /* exit(IDLE) -> entry(ACTIVE) */
-elib_fsm_cb_poll(&ctx, 10, &msg);          /* calls event(msg) first, then run */
+elib_fsm_cb_poll(&ctx, 10);                /* calls run(ACTIVE, 10) only */
 
-/* deliver an event on demand (does not trigger run; callable several times per tick) */
+/* events go through dispatch alone (no run; callable several times per tick) */
+elib_fsm_cb_dispatch(&ctx, &msg);
 elib_fsm_cb_dispatch(&ctx, &key_event);
 ```
 
@@ -213,13 +216,13 @@ Runtime protection (defence in depth): the `hsm_hist` table is not const, so the
 `goto(target, delay_ms > 0)`:
 
 1. **exit happens immediately**: the call exits the source state (`fsm_cb` fires the `exit` callback right away; `current` becomes "no state")
-2. **entry happens at expiry**: on the `poll()` tick whose accumulated period covers `delay_ms`, `entry(target)` runs first, then the new state handles this tick's event and `run`
+2. **entry happens at expiry**: on the `poll()` tick whose accumulated period covers `delay_ms`, `entry(target)` runs first, then the new state's `run` receives this tick's period
 
 While suspended (the critical window):
 
 - `current()` / `poll()` return `ELIB_FSM_STATE_INVALID`; `previous()` still returns the source state
-- Events go to the `transition_event` callback registered at init (fsm_cb) and are dropped when none is registered; the `remaining_ms` argument is the value **before** this tick's period is deducted
-- **`poll(period_ms = 0)` is a legal call**: no time elapses and the delay countdown does not advance at all (no number of calls triggers it prematurely), yet critical-state events **are still delivered** — using a `period=0` poll as a pure event pump is a documented contract
+- Events never ride on a tick: `poll` only counts the delay down. Events must go through `dispatch`; during the critical window `dispatch` hands them to the `transition_event` callback registered at init (fsm_cb), dropping them when none is registered. `remaining_ms` is the value at the moment `dispatch` is called
+- **`poll(period_ms = 0)` is a legal call**: no time elapses and the delay countdown does not advance at all (no number of calls triggers it prematurely); `poll` is not an event pump, and `run` is still called with period 0
 - Calling `goto` again while suspended replaces the pending target (no duplicate exit); `goto(target, 0)` lands immediately (the source has already exited, so **no second exit is fired**)
 - Cancelling a pending delayed transition (whoever the original target was): `goto(previous(), 0)` returns straight to the source state — the library offers no cancel API, and this idiom is the cancellation
 
@@ -251,7 +254,7 @@ In the three callback modes, `init` sets `initialized` before firing the entry o
 | `elib_fsm_init(ctx, initial)` | Initialize and set the initial state (this mode has no table and no validation; `initial` is a user-defined value) |
 | `elib_fsm_deinit(ctx)` | Deinitialize |
 | `elib_fsm_goto(ctx, target, delay_ms)` | Transition to a state; `delay=0` is immediate, `delay>0` delayed; a further goto while suspended replaces the target |
-| `elib_fsm_poll(ctx, period_ms)` | Advance one tick and return the state; returns -1 while waiting out a delay; `period_ms=0` is legal (no time elapses, the delay freezes) |
+| `elib_fsm_poll(ctx, period_ms)` | Advance one tick and return the state; returns -1 while waiting out a delay; `period_ms=0` is legal (no time elapses, the delay freezes); identical signature in all four modes |
 | `elib_fsm_current(ctx)` | Current state; returns -1 while waiting out a delay |
 | `elib_fsm_previous(ctx)` | The last valid state (during a delay it returns the delayed source state, not -1) |
 
@@ -262,8 +265,8 @@ In the three callback modes, `init` sets `initialized` before firing the entry o
 | `elib_fsm_cb_init(ctx, states, state_count, initial, user_data, transition_event)` | Initialize (with the full validation matrix, see above); the entry of the initial state is fired inside init |
 | `elib_fsm_cb_deinit(ctx)` | Deinitialize |
 | `elib_fsm_cb_goto(ctx, target, delay_ms)` | `delay=0` immediate (exit→entry); `delay>0` delayed (exit now, entry at expiry); a target outside the table returns `STATE_NOT_FOUND` and fires no callback |
-| `elib_fsm_cb_poll(ctx, period_ms, event_data)` | One tick: a normal tick runs event then run; an expiry tick runs entry(target) and then lets the new state handle event/run; a critical tick hands the event to `transition_event` and skips event/run; `event_data=NULL` means "no event" — all event callbacks are skipped and run proceeds as usual |
-| `elib_fsm_cb_dispatch(ctx, event_data)` | Deliver an event on demand (does not trigger run; callable several times per tick); during the critical window it is likewise handed to `transition_event`; `event_data=NULL` returns OK directly |
+| `elib_fsm_cb_poll(ctx, period_ms)` | One tick: a normal tick calls `run(current, period_ms)`; an expiry tick runs entry(target) then `run(target, period_ms)`; a critical tick fires **no callback at all** and only counts the delay down; `period_ms` reaches run verbatim (0 included); **never delivers an event** |
+| `elib_fsm_cb_dispatch(ctx, event_data)` | The **only** event entry point: deliver on demand (does not trigger run; callable several times per tick); during the critical window it hands the event to `transition_event`; `event_data=NULL` returns OK directly |
 | `elib_fsm_cb_current(ctx)` / `elib_fsm_cb_previous(ctx)` | Same semantics as switch/case |
 
 **Critical-state event callback (`transition_event`)**:
@@ -273,7 +276,7 @@ In the three callback modes, `init` sets `initialized` before firing the entry o
 | `event_data` | Event data pointer |
 | `from` | The source state that has already been exited |
 | `to` | The target state to be entered |
-| `remaining_ms` | Milliseconds left until expiry (before this tick's period is deducted) |
+| `remaining_ms` | Milliseconds left until expiry (the value at the moment `dispatch` is called) |
 | `user_data` | User data |
 
 ### Hierarchical State Machine
@@ -285,7 +288,7 @@ State descriptor (`elib_fsm_hsm_state_desc_t`):
 | `state` | State value (unique, ≠ -1) |
 | `parent` | Parent state, INVALID = top level (must exist in the table, the chain bound applies, see the validation matrix) |
 | `initial` | Default substate; a leaf must use INVALID and a composite must point at an **immediate** child |
-| `entry` / `exit` | Enter/exit callbacks (nullable); `run` in hsm is meaningful only for **leaves**: poll calls the run of the current leaf only and a composite's run is ignored (consistent with family precedent, documented rather than rejected) |
+| `entry` / `exit` | Enter/exit callbacks (nullable); `run` in hsm is meaningful only for **leaves**: poll calls the run of the current leaf only and a composite's run is ignored (consistent with family precedent, documented rather than rejected); the `run` signature is `void (*)(uint32_t period_ms, void *user_data)` and the period is forwarded verbatim |
 | `handler` | Event handling callback (nullable), `bool (*)(void *event_data, void *user_data)`; returning `true` means handled (stop bubbling) |
 
 | Function | Description |
@@ -293,7 +296,7 @@ State descriptor (`elib_fsm_hsm_state_desc_t`):
 | `elib_fsm_hsm_init(ctx, states, state_count, initial, user_data)` | Initialize (full validation matrix); descend to the leaf along the initial chain, firing every entry on the path top-down inside init |
 | `elib_fsm_hsm_deinit(ctx)` | Deinitialize |
 | `elib_fsm_hsm_goto(ctx, target)` | External transition (strict LCA domain, see Core Semantics); a target outside the table returns `STATE_NOT_FOUND` and the machine stays put |
-| `elib_fsm_hsm_poll(ctx)` | One tick: calls the current leaf's run and returns the leaf state |
+| `elib_fsm_hsm_poll(ctx, period_ms)` | One tick: calls the current leaf's `run(period_ms)` and returns the leaf state; the period is forwarded only, the engine keeps no state |
 | `elib_fsm_hsm_dispatch(ctx, event_data)` | The event bubbles from the leaf to the root along the active path; a goto inside a handler stops it (including a goto to the same leaf, see Core Semantics); `event_data=NULL` returns false |
 | `elib_fsm_hsm_current(ctx)` | Current leaf state |
 
@@ -307,7 +310,7 @@ The descriptor has one extra field, `last_active` — **deep history managed by 
 | `elib_fsm_hsm_hist_deinit(ctx)` | Deinitialize |
 | `elib_fsm_hsm_hist_goto(ctx, target)` | External transition (same domain semantics as hsm); leaf resolution is **history first** (the `last_active` chain), falling back to the initial chain when there is no history; once resolved, the whole chain is written back up to the top level |
 | `elib_fsm_hsm_hist_reset(ctx, target)` | First clears **all** history (back to `initial`), then enters the resolved leaf of `target` through a clean chain and writes the whole chain back — including ancestors outside the transition domain that take no part in exit/entry; **when the resolved leaf is already the current leaf no exit/entry is fired** (a pure history reset); a `target` outside the table returns `STATE_NOT_FOUND` |
-| `elib_fsm_hsm_hist_poll(ctx)` / `elib_fsm_hsm_hist_dispatch(ctx, event_data)` / `elib_fsm_hsm_hist_current(ctx)` | Same as hsm |
+| `elib_fsm_hsm_hist_poll(ctx, period_ms)` / `elib_fsm_hsm_hist_dispatch(ctx, event_data)` / `elib_fsm_hsm_hist_current(ctx)` | Same as hsm |
 
 **Choosing hsm vs hsm_hist**:
 
@@ -342,9 +345,19 @@ Note the following when upgrading from v1 (the ctx memory layout is incompatible
 8. **Build system**: `CMakeLists.txt` and the `.github` CI are removed (family convention: no build system, see the compile commands above)
 9. **What hsm/hist do not offer** (unchanged from v1, explicit non-goals): delayed goto, previous, cancel; the UML internal transition/entry-point/guard/choice pseudostates; event queues; orthogonal regions
 
+## Semantic Changes from v2 to v3
+
+Note the following when upgrading from v2 (**callback signatures are incompatible**; the ctx layout is unchanged):
+
+1. **poll signature unified**: all four modes take `poll(ctx, period_ms)` — `elib_fsm_hsm_poll` / `elib_fsm_hsm_hist_poll` gain a `period_ms` parameter; `elib_fsm` / `elib_fsm_cb` are unchanged
+2. **Events only through dispatch**: `elib_fsm_cb_poll(ctx, period_ms, event_data)` loses the `event_data` parameter; `poll` no longer calls a state's `event` callback and no longer relays critical-window events to `transition_event` — `elib_fsm_cb_dispatch` is the only remaining event entry point of the callback mode
+3. **run takes the period**: the shared `elib_fsm_cb_run_fn` becomes `void (*)(uint32_t period_ms, void *user_data)` for cb/hsm/hsm_hist alike; `period_ms` is forwarded verbatim (0 included, and the expiring tick gets this tick's own period, never an overshoot remainder)
+4. **poll(0) narrows**: still legal (no time elapses, the delay freezes, run gets 0), but it is no longer an event pump — critical-window events can only be handed over by `dispatch`; `transition_event`'s `remaining_ms` is now the value at the moment `dispatch` is called
+5. **Cheaper porting**: all four modes share one tick call site and one run contract; moving a machine between modes only swaps the type prefix and the `goto`/`dispatch` family of APIs
+
 ## Testing
 
-Build and run the four assertion test suites on the host (each has the ported v1 cases plus v2 additions: the validation matrix, the same-leaf bubbling regression, the poll(0) contract, the reset short-circuit, and so on):
+Build and run the four assertion test suites on the host (each has the ported v1 cases plus v2/v3 additions: the validation matrix, the same-leaf bubbling regression, the poll(0) contract, the reset short-circuit, period forwarding, events only through dispatch, and so on):
 
 ```bash
 gcc -std=c99 -Wall -Wextra -o test_fsm test/test_elib_fsm.c src/elib_fsm_core.c -I include && ./test_fsm
@@ -356,4 +369,4 @@ gcc -std=c99 -Wall -Wextra -o test_hsm test/test_elib_fsm_hsm.c src/elib_fsm_hsm
 gcc -std=c99 -Wall -Wextra -o test_hsm_hist test/test_elib_fsm_hsm_hist.c src/elib_fsm_hsm_hist_core.c -I include && ./test_hsm_hist
 ```
 
-All tests compile clean with arm-none-eabi-gcc (`-std=c99 -Wall -Wextra -Werror`), and every assertion's expected value was derived by hand.
+All tests compile clean with arm-none-eabi-gcc (`-std=c99 -Wall -Wextra -Werror -pedantic`) and MSVC (`/std:c11 /W4 /WX`), and every assertion's expected value was derived by hand.

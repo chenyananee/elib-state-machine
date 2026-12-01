@@ -38,6 +38,7 @@
 static int entry_count;
 static int exit_count;
 static int run_count;
+static uint32_t last_run_period;
 static elib_fsm_state_t last_entry_state;
 static elib_fsm_state_t last_exit_state;
 
@@ -45,6 +46,7 @@ static void reset_callback_state(void) {
     entry_count = 0;
     exit_count = 0;
     run_count = 0;
+    last_run_period = 0;
     last_entry_state = -99;
     last_exit_state = -99;
 }
@@ -61,9 +63,10 @@ static void on_exit(elib_fsm_state_t state, void *user_data) {
     last_exit_state = state;
 }
 
-static void on_run(void *user_data) {
+static void on_run(uint32_t period_ms, void *user_data) {
     (void)user_data;
     run_count++;
+    last_run_period = period_ms;
 }
 
 /* Handler tracking */
@@ -95,10 +98,19 @@ static bool on_handler_goto_s2(void *event_data, void *user_data) {
     return true;
 }
 
+/* Handler-run counters: declared before the fixtures that use them */
+static int s1_handler_count;
+static int a_handler_count;
+static int root_handler_count;
+static bool s1_handler_result;
+static bool a_handler_result;
+static bool root_handler_result;
+
 /* v2 same-leaf regression handlers */
 static bool on_handler_goto_self(void *event_data, void *user_data) {
-    (void)event_data;
     (void)user_data;
+    s1_handler_count++;
+    last_handler_id = *(int *)event_data;
     if (handler_ctx != NULL) {
         elib_fsm_hsm_goto(handler_ctx, ST_S1);   /* self, returns false: the
                                                       stop must come from the
@@ -108,8 +120,9 @@ static bool on_handler_goto_self(void *event_data, void *user_data) {
 }
 
 static bool on_handler_goto_ancestor_sameleaf(void *event_data, void *user_data) {
-    (void)event_data;
     (void)user_data;
+    s1_handler_count++;
+    last_handler_id = *(int *)event_data;
     if (handler_ctx != NULL) {
         elib_fsm_hsm_goto(handler_ctx, ST_A);    /* A's initial chain lands
                                                       back on S1 */
@@ -147,13 +160,6 @@ static const elib_fsm_hsm_state_desc_t test_states[] = {
 #define TEST_STATE_COUNT (sizeof(test_states) / sizeof(test_states[0]))
 
 /* Handler implementations for dispatch test */
-static int s1_handler_count;
-static int a_handler_count;
-static int root_handler_count;
-static bool s1_handler_result;
-static bool a_handler_result;
-static bool root_handler_result;
-
 static void reset_dispatch_tracking(void) {
     s1_handler_count = 0;
     a_handler_count = 0;
@@ -488,7 +494,7 @@ static void test_uninitialized_context(void) {
     elib_fsm_hsm_deinit(&test_ctx);
 
     assert(elib_fsm_hsm_goto(&test_ctx, ST_S2) == ELIB_FSM_ERR_NOT_INITIALIZED);
-    assert(elib_fsm_hsm_poll(&test_ctx) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_hsm_poll(&test_ctx, 10) == ELIB_FSM_STATE_INVALID);
     int evt1 = 1;
     assert(elib_fsm_hsm_dispatch(&test_ctx, &evt1) == false);
     assert(elib_fsm_hsm_current(&test_ctx) == ELIB_FSM_STATE_INVALID);
@@ -694,19 +700,37 @@ static void test_poll_calls_run(void) {
     elib_fsm_hsm_init(&test_ctx, test_states, TEST_STATE_COUNT, ST_ROOT, NULL);
     reset_callback_state();
 
-    elib_fsm_state_t state = elib_fsm_hsm_poll(&test_ctx);
+    elib_fsm_state_t state = elib_fsm_hsm_poll(&test_ctx, 10);
     assert(state == ST_S1);
     assert(run_count == 1);
 
-    elib_fsm_hsm_poll(&test_ctx);
+    elib_fsm_hsm_poll(&test_ctx, 10);
     assert(run_count == 2);
+
+    printf("PASSED\n");
+}
+
+/* v3: the tick period reaches the active leaf's run verbatim. */
+static void test_poll_forwards_period_to_run(void) {
+    printf("Test: poll forwards period_ms to the leaf run... ");
+    reset_test();
+    elib_fsm_hsm_init(&test_ctx, test_states, TEST_STATE_COUNT, ST_ROOT, NULL);
+    reset_callback_state();
+
+    elib_fsm_hsm_poll(&test_ctx, 7);
+    assert(run_count == 1);
+    assert(last_run_period == 7);
+
+    elib_fsm_hsm_poll(&test_ctx, 0);
+    assert(run_count == 2);
+    assert(last_run_period == 0);
 
     printf("PASSED\n");
 }
 
 static void test_poll_null_ctx(void) {
     printf("Test: poll with null ctx... ");
-    assert(elib_fsm_hsm_poll(NULL) == ELIB_FSM_STATE_INVALID);
+    assert(elib_fsm_hsm_poll(NULL, 10) == ELIB_FSM_STATE_INVALID);
     printf("PASSED\n");
 }
 
@@ -724,7 +748,7 @@ static void test_poll_skips_null_run(void) {
     elib_fsm_hsm_init(&ctx, no_run_states, 3, ST_ROOT, NULL);
     run_count = 0;
 
-    elib_fsm_state_t state = elib_fsm_hsm_poll(&ctx);
+    elib_fsm_state_t state = elib_fsm_hsm_poll(&ctx, 10);
     assert(state == ST_S1);
     assert(run_count == 0);
 
@@ -1035,6 +1059,7 @@ int main(void) {
 
     printf("--- poll ---\n");
     test_poll_calls_run();
+    test_poll_forwards_period_to_run();
     test_poll_null_ctx();
     test_poll_skips_null_run();
 

@@ -9,7 +9,7 @@ elibs 家族成员：零动态内存、零全局变量、C99、单头伞公共 A
 ## 特性
 
 - **Switch/Case 状态机** (`elib_fsm`)：轻量级状态跟踪器，支持立即/延迟跳转
-- **回调状态机** (`elib_fsm_cb`)：entry/exit/run/event 回调调度、按需事件分发、延迟跳转、临界期事件转交
+- **回调状态机** (`elib_fsm_cb`)：entry/exit/run/event 回调调度、按需事件分发（事件**只**经 `dispatch`）、延迟跳转、临界期事件转交
 - **层次状态机** (`elib_fsm_hsm`)：父子状态、事件冒泡、外部跳转（严格 LCA 域）语义
 - **带历史的层次状态机** (`elib_fsm_hsm_hist`)：深历史，`goto` 自动恢复上次活跃的子状态；`reset` 一键回初始
 - **init 全量结构校验**：状态表在 `init` 时一次性校验——环、超深、重复值、保留值 `-1`、悬垂引用、非直系 initial，全部拒绝；非法配置活不到运行时
@@ -44,6 +44,8 @@ gcc -std=c99 -DELIB_FSM_HSM_MAX_DEPTH=32 -c elib_fsm_hsm_hist_core.c -I include
 未定义时使用默认值 `16`。
 
 ## 快速入门
+
+四种模式的 `poll` 签名完全一致：`poll(ctx, period_ms)`。`period_ms` 是本拍周期，会原样传给 `run`（含 0）；事件永远不随 `poll` 到达，只经各模式的 `dispatch`。
 
 ### Switch/Case 状态机
 
@@ -82,7 +84,7 @@ while (1) {
 
 static void on_entry(elib_fsm_state_t state, void *user_data) { /* ... */ }
 static void on_exit(elib_fsm_state_t state, void *user_data) { /* ... */ }
-static void on_run(void *user_data) { /* ... */ }
+static void on_run(uint32_t period_ms, void *user_data) { /* 本拍周期原样传入 */ }
 static void on_event(void *event_data, void *user_data) { /* ... */ }
 
 static const elib_fsm_cb_state_desc_t states[] = {
@@ -95,9 +97,10 @@ elib_fsm_cb_ctx_t ctx;
 elib_fsm_cb_init(&ctx, states, 2, STATE_IDLE, NULL, NULL);
 
 elib_fsm_cb_goto(&ctx, STATE_ACTIVE, 0);   /* exit(IDLE) -> entry(ACTIVE) */
-elib_fsm_cb_poll(&ctx, 10, &msg);          /* 先调 event(msg)，再调 run */
+elib_fsm_cb_poll(&ctx, 10);                /* 只调 run(ACTIVE, 10)，不投递事件 */
 
-/* 按需投递事件（不触发 run，一个 tick 内可多次调用） */
+/* 事件只走 dispatch（不触发 run，一个 tick 内可多次调用） */
+elib_fsm_cb_dispatch(&ctx, &msg);
 elib_fsm_cb_dispatch(&ctx, &key_event);
 ```
 
@@ -213,13 +216,13 @@ elib_fsm_hsm_hist_reset(&fsm, ST_ROOT);  /* 清空全部历史，回到干净的
 `goto(target, delay_ms > 0)`：
 
 1. **exit 即刻**：调用即退出源状态（`fsm_cb` 立即触发 `exit` 回调；`current` 进入"无状态"）
-2. **entry 到期**：`poll()` 累计的周期覆盖 `delay_ms` 的那一拍，先 `entry(target)`，再让新状态处理本拍事件与 `run`
+2. **entry 到期**：`poll()` 累计的周期覆盖 `delay_ms` 的那一拍，先 `entry(target)`，再由新状态的 `run` 收到本拍周期
 
 挂起期间（临界窗口）：
 
 - `current()` / `poll()` 返回 `ELIB_FSM_STATE_INVALID`，`previous()` 仍返回源状态
-- 事件交给 init 时注册的 `transition_event` 回调（fsm_cb），未注册则丢弃；`remaining_ms` 参数是**扣除本拍周期之前**的值
-- **`poll(period_ms = 0)` 是合法调用**：零时间流逝，延迟倒计时完全不推进（无论调多少次都不会误触发），但临界态事件**仍会投递**——把 `period=0` 的 poll 当纯事件泵用是文档契约
+- 事件不随 tick 投递：`poll` 只递减倒计时；事件必须走 `dispatch`，临界期由 `dispatch` 交给 init 时注册的 `transition_event` 回调（fsm_cb），未注册则丢弃；`remaining_ms` 是 **dispatch 调用时刻**的剩余值
+- **`poll(period_ms = 0)` 是合法调用**：零时间流逝，延迟倒计时完全不推进（无论调多少次都不会误触发）；`poll` 不是事件泵，`run` 仍会以周期 0 被调用
 - 挂起期间再次 `goto`：延迟中的目标被替换（不重复 exit）；用 `goto(目标, 0)` 立即落地（源已 exit，**不再触发第二次 exit**）
 - 取消一个挂起的延迟转移（不关心原目标是谁）：`goto(previous(), 0)` 直接回到源状态——本库不提供 cancel API，此习语即取消
 
@@ -251,7 +254,7 @@ handler 的返回值与goto 的关系：跳转了就停（返回 `true`）；没
 | `elib_fsm_init(ctx, initial)` | 初始化，设置初始状态（本模式无表，无校验；`initial` 即用户自定义值） |
 | `elib_fsm_deinit(ctx)` | 反初始化 |
 | `elib_fsm_goto(ctx, target, delay_ms)` | 跳转状态，`delay=0` 立即，`delay>0` 延迟；挂起期间再次 goto 替换目标 |
-| `elib_fsm_poll(ctx, period_ms)` | 推进一拍并返回状态；延迟等待中返回 -1；`period_ms=0` 合法（零时间流逝，延迟冻结） |
+| `elib_fsm_poll(ctx, period_ms)` | 推进一拍并返回状态；延迟等待中返回 -1；`period_ms=0` 合法（零时间流逝，延迟冻结）；与其余三模式签名一致 |
 | `elib_fsm_current(ctx)` | 当前状态；延迟等待中返回 -1 |
 | `elib_fsm_previous(ctx)` | 上一个有效状态（延迟期间返回延迟的源状态，不返回 -1） |
 
@@ -262,8 +265,8 @@ handler 的返回值与goto 的关系：跳转了就停（返回 `true`）；没
 | `elib_fsm_cb_init(ctx, states, state_count, initial, user_data, transition_event)` | 初始化（含全量校验矩阵，见上）；初始状态的 entry 在 init 内触发 |
 | `elib_fsm_cb_deinit(ctx)` | 反初始化 |
 | `elib_fsm_cb_goto(ctx, target, delay_ms)` | `delay=0` 立即（exit→entry）；`delay>0` 延迟（exit 即刻、entry 到期）；目标在表外返回 `STATE_NOT_FOUND`，不触发任何回调 |
-| `elib_fsm_cb_poll(ctx, period_ms, event_data)` | 一拍：正常拍先 event 后 run；到期拍先 entry(target) 再让新状态 event/run；临界拍事件交 `transition_event`、跳过 event/run；`event_data=NULL` 表示"无事件"，事件回调全跳过、run 照常 |
-| `elib_fsm_cb_dispatch(ctx, event_data)` | 按需投递事件（不触发 run，可一拍多次）；临界期同样转交 `transition_event`；`event_data=NULL` 直接返回 OK |
+| `elib_fsm_cb_poll(ctx, period_ms)` | 一拍：正常拍调 `run(current, period_ms)`；到期拍先 entry(target) 再调 `run(target, period_ms)`；临界拍**不触发任何回调**、只递减倒计时；`period_ms` 原样传给 run（含 0）；**不投递事件** |
+| `elib_fsm_cb_dispatch(ctx, event_data)` | **唯一**事件入口：按需投递（不触发 run，可一拍多次）；临界期转交 `transition_event`；`event_data=NULL` 直接返回 OK |
 | `elib_fsm_cb_current(ctx)` / `elib_fsm_cb_previous(ctx)` | 同 switch/case 语义 |
 
 **临界状态事件回调 (`transition_event`)**：
@@ -273,7 +276,7 @@ handler 的返回值与goto 的关系：跳转了就停（返回 `true`）；没
 | `event_data` | 事件数据指针 |
 | `from` | 已退出的源状态 |
 | `to` | 待进入的目标状态 |
-| `remaining_ms` | 距到期剩余毫秒（扣除本拍周期之前） |
+| `remaining_ms` | 距到期剩余毫秒（dispatch 调用时刻的值） |
 | `user_data` | 用户数据 |
 
 ### 层次状态机
@@ -285,7 +288,7 @@ handler 的返回值与goto 的关系：跳转了就停（返回 `true`）；没
 | `state` | 状态值（唯一，≠ -1） |
 | `parent` | 父状态，INVALID = 顶层（必须表内存在，链上界受限，见校验矩阵） |
 | `initial` | 默认子状态，叶子必须为 INVALID；复合态必须指向**直系**子状态 |
-| `entry` / `exit` | 进入/退出回调（nullable）；hsm 的 `run` 只对**叶子**有意义：poll 只调当前叶子的 run，复合态的 run 被忽略（与家族先例一致，文档声明而非拒绝） |
+| `entry` / `exit` | 进入/退出回调（nullable）；hsm 的 `run` 只对**叶子**有意义：poll 只调当前叶子的 run，复合态的 run 被忽略（与家族先例一致，文档声明而非拒绝）；`run` 签名 `void (*)(uint32_t period_ms, void *user_data)`，周期原样传入 |
 | `handler` | 事件处理回调（nullable），`bool (*)(void *event_data, void *user_data)`；返回 `true` 表示已处理（停止冒泡） |
 
 | 函数 | 说明 |
@@ -293,7 +296,7 @@ handler 的返回值与goto 的关系：跳转了就停（返回 `true`）；没
 | `elib_fsm_hsm_init(ctx, states, state_count, initial, user_data)` | 初始化（全量校验矩阵）；沿 initial 链降到叶子，路径全部 entry 自顶向下在 init 内触发 |
 | `elib_fsm_hsm_deinit(ctx)` | 反初始化 |
 | `elib_fsm_hsm_goto(ctx, target)` | 外部跳转（严格 LCA 域，见核心语义）；目标在表外返回 `STATE_NOT_FOUND`，机器不动 |
-| `elib_fsm_hsm_poll(ctx)` | 一拍：调当前叶子 run，返回叶子状态 |
+| `elib_fsm_hsm_poll(ctx, period_ms)` | 一拍：调当前叶子 `run(period_ms)`，返回叶子状态；周期仅转发，引擎不保存状态 |
 | `elib_fsm_hsm_dispatch(ctx, event_data)` | 事件沿活跃路径自叶向根冒泡；handler 内 goto 即停（含同叶 goto，见核心语义）；`event_data=NULL` 返回 false |
 | `elib_fsm_hsm_current(ctx)` | 当前叶子状态 |
 
@@ -307,7 +310,7 @@ handler 的返回值与goto 的关系：跳转了就停（返回 `true`）；没
 | `elib_fsm_hsm_hist_deinit(ctx)` | 反初始化 |
 | `elib_fsm_hsm_hist_goto(ctx, target)` | 外部跳转（域语义同 hsm）；叶子解析**历史优先**（`last_active` 链），无历史走 initial 链；解析完成后整条链回写到顶层 |
 | `elib_fsm_hsm_hist_reset(ctx, target)` | 先清空**全部**历史（回 `initial`），再以干净链进入 `target` 的解析叶子并回写整链——含跳转域之外、不参与 exit/entry 的祖先；**解析叶子即当前叶子时不触发任何 exit/entry**（纯历史重置）；`target` 在表外返回 `STATE_NOT_FOUND` |
-| `elib_fsm_hsm_hist_poll(ctx)` / `elib_fsm_hsm_hist_dispatch(ctx, event_data)` / `elib_fsm_hsm_hist_current(ctx)` | 同 hsm |
+| `elib_fsm_hsm_hist_poll(ctx, period_ms)` / `elib_fsm_hsm_hist_dispatch(ctx, event_data)` / `elib_fsm_hsm_hist_current(ctx)` | 同 hsm |
 
 **hsm vs hsm_hist 选择**：
 
@@ -342,9 +345,19 @@ handler 的返回值与goto 的关系：跳转了就停（返回 `true`）；没
 8. **构建系统**：`CMakeLists.txt` 与 `.github` CI 移除（家族规范：无构建系统，编译命令见上文）
 9. **hsm/hist 不提供的功能**（与 v1 一致，明确非目标）：延迟 goto、previous、cancel；UML 内部转移/entry-point/guard/choice 伪状态；事件队列；正交区域
 
+## v2 → v3 语义变化
+
+从 v2 升级请注意（**回调签名不兼容**，ctx 布局未变）：
+
+1. **poll 签名统一**：四种模式一律 `poll(ctx, period_ms)`——`elib_fsm_hsm_poll` / `elib_fsm_hsm_hist_poll` 新增 `period_ms` 参数；`elib_fsm` / `elib_fsm_cb` 不变
+2. **事件只走 dispatch**：`elib_fsm_cb_poll(ctx, period_ms, event_data)` 删除 `event_data` 形参；`poll` 不再调用 state 的 `event` 回调，也不再向 `transition_event` 转交临界期事件——cb 的事件入口只剩 `elib_fsm_cb_dispatch`
+3. **run 带周期**：共用回调 `elib_fsm_cb_run_fn` 改为 `void (*)(uint32_t period_ms, void *user_data)`；cb/hsm/hsm_hist 三种模式统一，`period_ms` 原样传入（含 0，到期拍传本拍原值而非超出余量）
+4. **poll(0) 语义收窄**：仍合法（零时间流逝、延迟冻结、run 收到 0），但不再是"事件泵"——临界期事件只能由 `dispatch` 转交；`transition_event` 的 `remaining_ms` 改为 dispatch 调用时刻的剩余值
+5. **移植成本降低**：四种模式共用同一个 tick 调用点与同一套 run 契约，跨模式移植只需替换类型前缀与 `goto`/`dispatch` 族 API
+
 ## 测试
 
-宿主编译并运行四套断言测试（每组含 v1 平移用例 + v2 新增：校验矩阵、同叶冒泡回归、poll(0) 契约、reset 短路等）：
+宿主编译并运行四套断言测试（每组含 v1 平移用例 + v2/v3 新增：校验矩阵、同叶冒泡回归、poll(0) 契约、reset 短路、周期转发、事件只经 dispatch 等）：
 
 ```bash
 gcc -std=c99 -Wall -Wextra -o test_fsm test/test_elib_fsm.c src/elib_fsm_core.c -I include && ./test_fsm
@@ -356,4 +369,4 @@ gcc -std=c99 -Wall -Wextra -o test_hsm test/test_elib_fsm_hsm.c src/elib_fsm_hsm
 gcc -std=c99 -Wall -Wextra -o test_hsm_hist test/test_elib_fsm_hsm_hist.c src/elib_fsm_hsm_hist_core.c -I include && ./test_hsm_hist
 ```
 
-全部测试以 arm-none-eabi-gcc（`-std=c99 -Wall -Wextra -Werror`）编译通过，断言期望值逐条手工推导。
+全部测试以 arm-none-eabi-gcc（`-std=c99 -Wall -Wextra -Werror -pedantic`）与 MSVC（`/std:c11 /W4 /WX`）编译通过，断言期望值逐条手工推导。

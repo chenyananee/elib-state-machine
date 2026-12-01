@@ -144,8 +144,7 @@ elib_fsm_err_t elib_fsm_cb_goto(elib_fsm_cb_ctx_t *ctx,
     return ELIB_FSM_OK;
 }
 
-elib_fsm_state_t elib_fsm_cb_poll(elib_fsm_cb_ctx_t *ctx, uint32_t period_ms,
-                                   void *event_data) {
+elib_fsm_state_t elib_fsm_cb_poll(elib_fsm_cb_ctx_t *ctx, uint32_t period_ms) {
     const elib_fsm_cb_state_desc_t *desc;
 
     if (ctx == NULL || !ctx->bit_flags.initialized) {
@@ -154,8 +153,7 @@ elib_fsm_state_t elib_fsm_cb_poll(elib_fsm_cb_ctx_t *ctx, uint32_t period_ms,
 
     if (ctx->delayed_target != ELIB_FSM_STATE_INVALID) {
         if (ctx->delayed_remaining <= period_ms) {
-            /* Expiring tick: land first, then the new state services
-             * the event and the run. */
+            /* Expiring tick: land first, then the new state runs. */
             ctx->previous = ctx->current;
             ctx->current = ctx->delayed_target;
             ctx->delayed_target = ELIB_FSM_STATE_INVALID;
@@ -164,15 +162,10 @@ elib_fsm_state_t elib_fsm_cb_poll(elib_fsm_cb_ctx_t *ctx, uint32_t period_ms,
             cb_call_entry(ctx, cb_find_state(ctx->states, ctx->state_count,
                                              ctx->current), ctx->current);
         } else {
-            /* Still pending (critical state): relay the event to the
-             * transition callback (remaining taken BEFORE the tick's
-             * period is applied), advance the countdown, skip event
-             * and run of the exited source state. */
-            if (ctx->transition_event != NULL && event_data != NULL) {
-                ctx->transition_event(event_data, ctx->current,
-                                      ctx->delayed_target,
-                                      ctx->delayed_remaining, ctx->user_data);
-            }
+            /* Still pending (critical state): nothing fires -- no
+             * entry, no event, no run -- the countdown advances and
+             * the caller sees "still waiting". Events reach a machine
+             * only through elib_fsm_cb_dispatch(). */
             if (period_ms > 0u) {
                 ctx->delayed_remaining -= period_ms;
             }
@@ -182,11 +175,8 @@ elib_fsm_state_t elib_fsm_cb_poll(elib_fsm_cb_ctx_t *ctx, uint32_t period_ms,
 
     /* Normal tick, or the tick the delayed transition landed on. */
     desc = cb_find_state(ctx->states, ctx->state_count, ctx->current);
-    if (desc != NULL && desc->event != NULL && event_data != NULL) {
-        desc->event(event_data, ctx->user_data);
-    }
     if (desc != NULL && desc->run != NULL) {
-        desc->run(ctx->user_data);
+        desc->run(period_ms, ctx->user_data);
     }
 
     return ctx->current;
